@@ -8,12 +8,12 @@ import React, {
 } from "react";
 import {
   Alert,
+  AppState,
   Animated,
   Easing,
   Image,
   KeyboardAvoidingView,
   Keyboard,
-  LayoutAnimation,
   Linking,
   Modal,
   NativeSyntheticEvent,
@@ -26,18 +26,17 @@ import {
   Text,
   TextInput,
   TextInputSelectionChangeEventData,
-  UIManager,
+  useWindowDimensions,
   View,
 } from "react-native";
-import { StatusBar as ExpoStatusBar } from "expo-status-bar";
 import * as DocumentPicker from "expo-document-picker";
 import * as FileSystem from "expo-file-system/legacy";
 import * as Print from "expo-print";
 import * as Sharing from "expo-sharing";
-import AsyncStorage from "@react-native-async-storage/async-storage";
+import { createWorkspaceStore } from "./src/workspace";
 
 import { markdownToHtml, SimpleMarkdown } from "./src/components/SimpleMarkdown";
-import { GUIDE_DOCUMENT_ID, LEGACY_BUNDLED_IDS, sampleDocuments } from "./src/data/sampleDocs";
+import { sampleDocuments } from "./src/data/sampleDocs";
 import { palettes } from "./src/theme";
 import type { Palette } from "./src/theme";
 import type {
@@ -48,50 +47,25 @@ import type {
   ThemeMode,
 } from "./src/types";
 
-const STORAGE_KEY = "tinymd-state-v1";
-const DOCUMENTS_DIR = `${FileSystem.documentDirectory ?? ""}documents/`;
 const EXPORTS_DIR = `${FileSystem.cacheDirectory ?? FileSystem.documentDirectory ?? ""}exports/`;
 
 type ExportFormat = "md" | "pdf";
 
-type PersistedState = {
-  documents: MarkdownDocument[];
-  selectedId: string;
-  themeMode: ThemeMode;
-  recentViewMode: RecentViewMode;
-};
-
-const APP_VERSION = "1.1.0";
+const APP_VERSION = "1.2.9";
 const PROJECT_URL = "https://github.com/TTZW1001/TinyMD";
-const GITHUB_MARK_URL = "https://github.githubassets.com/favicons/favicon-dark.png";
+const GITHUB_MARK_LIGHT_URL = "https://github.githubassets.com/favicons/favicon.png";
+const GITHUB_MARK_DARK_URL = "https://github.githubassets.com/favicons/favicon-dark.png";
 
 const CHANGELOG_ITEMS = [
-  "默认文档调整为《TinyMD使用指南》，首开内容更清晰。",
-  "进一步整理初始工作区，让成品状态更简洁。",
-  "继续优化阅读、编辑、导出与主题切换体验。",
-  "统一首发成品内容，适合直接安装开始使用。",
+  "统一输入框点按前后的文字排版，减少源码编辑时的多余留白。",
+  "各栏目常驻导入、导出和新建，调整搜索框与大字布局。",
+  "恢复经典按钮比例和间距，加深选中按钮底色。",
+  "恢复经典排版，分类集中到菜单，支持系统大字体。",
+  "源码工具栏新增撤销、重做和查找替换。",
+  "支持自定义分类、分类筛选和搜索。",
+  "自动保存编辑内容，减少本地重复存储。",
+  "支持分享到其他应用或导出到系统文件夹。",
 ];
-
-function migrateDocuments(docs: MarkdownDocument[]) {
-  const legacyIds = new Set(LEGACY_BUNDLED_IDS);
-  const bundledGuide = sampleDocuments[0];
-  const existingGuide = docs.find((doc) => doc.id === GUIDE_DOCUMENT_ID);
-  const userDocs = docs.filter((doc) => !doc.isBundled);
-  const hasGuide = docs.some((doc) => doc.id === GUIDE_DOCUMENT_ID);
-  const hasLegacyBundled = docs.some((doc) => legacyIds.has(doc.id));
-
-  if (!docs.length) {
-    return [...sampleDocuments];
-  }
-
-  if (!userDocs.length && (hasLegacyBundled || !hasGuide)) {
-    return [...sampleDocuments];
-  }
-
-  const preserved = docs.filter((doc) => !legacyIds.has(doc.id) && doc.id !== GUIDE_DOCUMENT_ID);
-  const nextDocs = [existingGuide ?? bundledGuide, ...preserved];
-  return nextDocs.length ? nextDocs : [...sampleDocuments];
-}
 
 function makeExcerpt(content: string) {
   return content
@@ -110,14 +84,6 @@ function formatTime(iso: string) {
   const diffHours = Math.floor(diffMinutes / 60);
   if (diffHours < 24) return `${diffHours} 小时前`;
   return `${date.getMonth() + 1}/${date.getDate()}`;
-}
-
-function slugify(title: string) {
-  return title
-    .toLowerCase()
-    .replace(/\.md$/i, "")
-    .replace(/[^a-z0-9\u4e00-\u9fa5]+/gi, "-")
-    .replace(/^-+|-+$/g, "");
 }
 
 function normalizeImportedTitle(name: string) {
@@ -157,20 +123,19 @@ function stripRedundantTitle(content: string, title: string) {
   return lines.join("\n");
 }
 
-async function ensureDocsDir() {
-  if (!FileSystem.documentDirectory) return;
-  const info = await FileSystem.getInfoAsync(DOCUMENTS_DIR);
-  if (!info.exists) {
-    await FileSystem.makeDirectoryAsync(DOCUMENTS_DIR, { intermediates: true });
-  }
-}
-
 async function ensureExportsDir() {
   const info = await FileSystem.getInfoAsync(EXPORTS_DIR);
   if (!info.exists) {
     await FileSystem.makeDirectoryAsync(EXPORTS_DIR, { intermediates: true });
   }
 }
+
+type PreparedExportArtifact = {
+  safeBaseName: string;
+  tempUri: string;
+  mimeType: string;
+  extension: "md" | "pdf";
+};
 
 export default function App() {
   const [ready, setReady] = useState(false);
@@ -181,12 +146,25 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState("");
   const [documents, setDocuments] = useState<MarkdownDocument[]>(sampleDocuments);
   const [selectedId, setSelectedId] = useState(sampleDocuments[0]?.id ?? "");
-  const [draftContent, setDraftContent] = useState(sampleDocuments[0]?.content ?? "");
+  const [store] = useState(createWorkspaceStore);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const [saveStatus, setSaveStatus] = useState("保存中…");
+  const [categories, setCategories] = useState<string[]>([]);
+  const [filter, setFilter] = useState<string | null>(null);
+  const [categoryMode, setCategoryMode] = useState<"filter" | "assign" | "create" | "rename" | null>(null);
+  const [categoryName, setCategoryName] = useState("");
+  const [editingCategory, setEditingCategory] = useState("");
+  const history = useRef({ undo: [] as string[], redo: [] as string[], lastTyped: 0 });
+  const editorInput = useRef<TextInput>(null);
+  const [showTools, setShowTools] = useState(false);
+  const [finding, setFinding] = useState(false);
+  const [needle, setNeedle] = useState("");
+  const [replacement, setReplacement] = useState("");
   const [selection, setSelection] = useState({ start: 0, end: 0 });
   const [exportOpen, setExportOpen] = useState(false);
   const [exportName, setExportName] = useState(stripExtension(sampleDocuments[0]?.title ?? "TinyMD 文档"));
   const [exportFormat, setExportFormat] = useState<ExportFormat>("md");
-  const [keyboardHeight, setKeyboardHeight] = useState(0);
   const [manageDocId, setManageDocId] = useState("");
   const [manageOpen, setManageOpen] = useState(false);
   const [manageDocTitle, setManageDocTitle] = useState("");
@@ -197,83 +175,147 @@ export default function App() {
   const deferredQuery = useDeferredValue(searchQuery);
   const palette = palettes[themeMode];
   const selectedDoc = documents.find((doc) => doc.id === selectedId) ?? documents[0];
-  const readerContent = selectedDoc ? stripRedundantTitle(draftContent, selectedDoc.title) : "";
+  const draftContent = selectedDoc?.content ?? "";
+  const readerContent = activeTab === "reader" && selectedDoc ? stripRedundantTitle(draftContent, selectedDoc.title) : "";
+  const { width, fontScale } = useWindowDimensions();
+  const stacked = (width - 32) / fontScale < 285;
   const topInset = (Platform.OS === "android" ? StatusBar.currentHeight ?? 0 : 0) + 6;
+  const githubMarkUrl = themeMode === "dark" ? GITHUB_MARK_DARK_URL : GITHUB_MARK_LIGHT_URL;
 
   useEffect(() => {
     let mounted = true;
 
     async function load() {
       try {
-        await ensureDocsDir();
-        const raw = await AsyncStorage.getItem(STORAGE_KEY);
-        if (!raw) {
+        const persisted = await store.load();
+        if (!mounted) return;
+        if (!persisted) {
           setReady(true);
           return;
         }
-        const persisted = JSON.parse(raw) as PersistedState;
-        if (!mounted) return;
-        const initialDocs = migrateDocuments(
-          persisted.documents?.length ? persisted.documents : sampleDocuments
-        );
+        setCategories(persisted.categories);
+        const initialDocs = persisted.documents.length ? persisted.documents : sampleDocuments;
         const selectedDocId = initialDocs.some((doc) => doc.id === persisted.selectedId)
           ? persisted.selectedId
           : initialDocs[0]?.id || "";
         setDocuments(initialDocs);
         setSelectedId(selectedDocId);
-        setDraftContent(
-          initialDocs.find((doc) => doc.id === selectedDocId)?.content ??
-            initialDocs[0]?.content ??
-            ""
-        );
-        setExportName(stripExtension(selectedDocId ? (initialDocs.find((doc) => doc.id === selectedDocId)?.title ?? initialDocs[0]?.title ?? "TinyMD 文档") : initialDocs[0]?.title ?? "TinyMD 文档"));
         setThemeMode(persisted.themeMode ?? "dark");
         setRecentViewMode(persisted.recentViewMode ?? "list");
+        setReady(true);
       } catch (error) {
         console.error("Failed to load TinyMD state", error);
-      } finally {
-        if (mounted) setReady(true);
+        if (mounted) setLoadFailed(true);
       }
     }
 
     load();
-    return () => {
-      mounted = false;
-    };
-  }, []);
+    return () => { mounted = false; };
+  }, [attempt, store]);
 
-  useEffect(() => {
-    if (Platform.OS === "android" && UIManager.setLayoutAnimationEnabledExperimental) {
-      UIManager.setLayoutAnimationEnabledExperimental(true);
+  const workspace = useMemo(() => ({
+    documents, categories, selectedId, themeMode, recentViewMode,
+  }), [documents, categories, selectedId, themeMode, recentViewMode]);
+  const pending = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const saveVersion = useRef(0);
+  const submitted = useRef<typeof workspace | null>(null);
+
+  async function persist(manual = false) {
+    if (pending.current) clearTimeout(pending.current);
+    pending.current = null;
+    submitted.current = workspace;
+    const version = ++saveVersion.current;
+    setSaveStatus("保存中…");
+    try {
+      await store.save(workspace);
+      if (version === saveVersion.current) {
+        setSaveStatus("已保存");
+        if (manual) setEditorMode("rendered");
+      }
+    } catch (error) {
+      console.error("Failed to save workspace", error);
+      if (version === saveVersion.current) setSaveStatus("保存失败 · 点击重试");
     }
-
-    const showEvent = Platform.OS === "ios" ? "keyboardWillShow" : "keyboardDidShow";
-    const hideEvent = Platform.OS === "ios" ? "keyboardWillHide" : "keyboardDidHide";
-    const showSub = Keyboard.addListener(showEvent, (event) => {
-      setKeyboardHeight(event.endCoordinates.height);
-    });
-    const hideSub = Keyboard.addListener(hideEvent, () => {
-      setKeyboardHeight(0);
-    });
-
-    return () => {
-      showSub.remove();
-      hideSub.remove();
-    };
-  }, []);
+  }
 
   useEffect(() => {
-    if (!ready || !selectedDoc) return;
-    const payload: PersistedState = {
-      documents,
-      selectedId,
-      themeMode,
-      recentViewMode,
-    };
-    AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(payload)).catch((error) => {
-      console.error("Failed to persist TinyMD state", error);
+    if (!ready || submitted.current === workspace) return;
+    ++saveVersion.current;
+    setSaveStatus("保存中…");
+    if (activeTab === "editor" && editorMode === "source") {
+      pending.current = setTimeout(() => persist(), 650);
+    } else {
+      persist();
+    }
+    const sub = AppState.addEventListener("change", state => {
+      if (state !== "active" && pending.current) persist();
     });
-  }, [documents, ready, recentViewMode, selectedDoc, selectedId, themeMode]);
+    return () => {
+      if (pending.current) clearTimeout(pending.current);
+      pending.current = null;
+      sub.remove();
+    };
+  }, [workspace, ready, activeTab, editorMode]);
+
+  function remember(stack: string[], text: string) {
+    stack.push(text);
+    let size = 0;
+    for (let i = stack.length - 1; i >= 0; i--) {
+      size += stack[i].length;
+      if (i < stack.length - 30 || (size > 500000 && i < stack.length - 1)) {
+        stack.splice(0, i + 1);
+        break;
+      }
+    }
+  }
+
+  function stepHistory(direction: "undo" | "redo") {
+    const previous = history.current[direction].pop();
+    if (previous === undefined) return;
+    remember(direction === "undo" ? history.current.redo : history.current.undo, draftContent);
+    history.current.lastTyped = 0;
+    const cursor = Math.min(selection.start, previous.length);
+    setSelection({ start: cursor, end: cursor });
+    updateContent(previous);
+  }
+
+  function setDraftContent(content: string, typing = false) {
+    if (content === draftContent) return;
+    const now = Date.now();
+    if (!typing || now - history.current.lastTyped > 650) remember(history.current.undo, draftContent);
+    history.current.lastTyped = typing ? now : 0;
+    history.current.redo.length = 0;
+    updateContent(content);
+  }
+
+  function findText(action: "next" | "replace" | "all") {
+    if (!needle) return;
+    const first = draftContent.indexOf(needle);
+    if (first < 0) {
+      Alert.alert("未找到匹配内容");
+      return;
+    }
+    editorInput.current?.focus();
+    if (action === "all") {
+      setDraftContent(draftContent.split(needle).join(replacement));
+      setSelection({ start: first, end: first + replacement.length });
+      return;
+    }
+    const hasSelection = draftContent.slice(selection.start, selection.end) === needle;
+    const next = draftContent.indexOf(needle, selection.end);
+    const start = action === "replace" && hasSelection ? selection.start : next < 0 ? first : next;
+    if (action === "replace") {
+      setDraftContent(draftContent.slice(0, start) + replacement + draftContent.slice(start + needle.length));
+    }
+    setSelection({ start, end: start + (action === "replace" ? replacement.length : needle.length) });
+  }
+
+  function updateContent(content: string) {
+    const updatedAt = new Date().toISOString();
+    setDocuments(current => current.map(doc => doc.id === selectedId
+      ? { ...doc, content, updatedAt, excerpt: makeExcerpt(content.slice(0, 512)) }
+      : doc));
+  }
 
   useEffect(() => {
     if (!selectedDoc) return;
@@ -298,17 +340,21 @@ export default function App() {
   }, [themeMode, themeFade]);
 
   const filteredDocs = useMemo(() => {
+    if (activeTab !== "recent") return [];
     const query = deferredQuery.trim().toLowerCase();
-    if (!query) return documents;
-    return documents.filter((doc) => {
-      const haystack = `${doc.title}\n${doc.excerpt}\n${doc.content}`.toLowerCase();
-      return haystack.includes(query);
-    });
-  }, [deferredQuery, documents]);
+    return documents.filter(doc =>
+      (filter === null || (doc.category ?? "") === filter) &&
+      (!query || doc.title.toLowerCase().includes(query) || doc.content.toLowerCase().includes(query))
+    );
+  }, [activeTab, deferredQuery, documents, filter]);
 
   function openDocument(doc: MarkdownDocument, nextTab: TabKey = "editor") {
+    if (doc.id !== selectedId) {
+      history.current = { undo: [], redo: [], lastTyped: 0 };
+      setFinding(false);
+      setShowTools(false);
+    }
     setSelectedId(doc.id);
-    setDraftContent(doc.content);
     setSelection({ start: 0, end: 0 });
     setExportOpen(false);
     startTransition(() => setActiveTab(nextTab));
@@ -336,9 +382,7 @@ export default function App() {
       nextText = `${draftContent.slice(0, start)}${value}${draftContent.slice(end)}`;
       const innerStart = start + prefix.length;
       const innerEnd = innerStart + content.length;
-      nextSelection = selectedText
-        ? { start: innerStart, end: innerEnd }
-        : { start: innerStart, end: innerEnd };
+      nextSelection = { start: innerStart, end: innerEnd };
     };
 
     const lineStart = draftContent.lastIndexOf("\n", start - 1) + 1;
@@ -402,19 +446,16 @@ export default function App() {
         return;
       }
 
-      await ensureDocsDir();
       const asset = result.assets[0];
       const importedTitle = normalizeImportedTitle(asset.name || "imported.md");
-      const safeName = `${slugify(importedTitle) || "document"}-${Date.now()}.md`;
-      const targetUri = `${DOCUMENTS_DIR}${safeName}`;
       const content = await FileSystem.readAsStringAsync(asset.uri, {
         encoding: FileSystem.EncodingType.UTF8,
       });
 
-      await FileSystem.copyAsync({
-        from: asset.uri,
-        to: targetUri,
-      });
+      if (asset.uri.startsWith(FileSystem.cacheDirectory + "DocumentPicker/")) {
+        await FileSystem.deleteAsync(asset.uri, { idempotent: true })
+          .catch(error => console.warn("Import cache cleanup failed", error));
+      }
 
       const nextDoc: MarkdownDocument = {
         id: `doc-${Date.now()}`,
@@ -422,11 +463,10 @@ export default function App() {
         content,
         excerpt: makeExcerpt(content),
         updatedAt: new Date().toISOString(),
-        originalUri: asset.uri,
-        storageUri: targetUri,
+        category: filter || undefined,
       };
 
-      setDocuments((current) => [nextDoc, ...current.filter((doc) => doc.id !== nextDoc.id)]);
+      setDocuments((current) => [nextDoc, ...current]);
       openDocument(nextDoc);
     } catch (error) {
       console.error("Import failed", error);
@@ -434,85 +474,107 @@ export default function App() {
     }
   }
 
-  async function saveDocument() {
-    if (!selectedDoc) return;
+  async function prepareExportArtifact(): Promise<PreparedExportArtifact | null> {
+    if (!selectedDoc) return null;
+    const latestContent = selectedDoc.content;
+    const safeBaseName = sanitizeFileName(exportName);
+    await ensureExportsDir();
 
-    try {
-      await ensureDocsDir();
-      const storageUri =
-        selectedDoc.storageUri ||
-        `${DOCUMENTS_DIR}${slugify(selectedDoc.title) || "document"}-${selectedDoc.id}.md`;
-
-      await FileSystem.writeAsStringAsync(storageUri, draftContent, {
+    if (exportFormat === "md") {
+      const tempUri = `${EXPORTS_DIR}${safeBaseName}.md`;
+      await FileSystem.writeAsStringAsync(tempUri, latestContent, {
         encoding: FileSystem.EncodingType.UTF8,
       });
-
-      const updatedDoc: MarkdownDocument = {
-        ...selectedDoc,
-        content: draftContent,
-        excerpt: makeExcerpt(draftContent),
-        updatedAt: new Date().toISOString(),
-        storageUri,
+      return {
+        safeBaseName,
+        tempUri,
+        mimeType: "text/markdown",
+        extension: "md",
       };
-
-      setDocuments((current) =>
-        current.map((doc) => (doc.id === updatedDoc.id ? updatedDoc : doc))
-      );
-      setEditorMode("rendered");
-      Alert.alert("已保存", "文档已保存到 TinyMD 本地目录。");
-    } catch (error) {
-      console.error("Save failed", error);
-      Alert.alert("保存失败", "当前文档没有成功写入本地目录。");
     }
+
+    const html = markdownToHtml(latestContent, {
+      background: palette.background,
+      text: palette.text,
+      muted: palette.textSoft,
+      border: palette.border,
+      accent: palette.primary,
+      panel: palette.panel,
+      title: safeBaseName,
+    });
+    const printResult = await Print.printToFileAsync({ html });
+    const tempUri = `${EXPORTS_DIR}${safeBaseName}.pdf`;
+    await FileSystem.moveAsync({
+      from: printResult.uri,
+      to: tempUri,
+    });
+    return {
+      safeBaseName,
+      tempUri,
+      mimeType: "application/pdf",
+      extension: "pdf",
+    };
   }
 
-  async function exportDocument() {
+  async function shareExportDocument() {
     if (!selectedDoc) return;
     try {
-      const latestContent = selectedDoc.id === selectedId ? draftContent : selectedDoc.content;
-      const safeBaseName = sanitizeFileName(exportName);
-      await ensureExportsDir();
-
-      let targetUri = `${EXPORTS_DIR}${safeBaseName}.md`;
-      let mimeType = "text/markdown";
-
-      if (exportFormat === "md") {
-        await FileSystem.writeAsStringAsync(targetUri, latestContent, {
-          encoding: FileSystem.EncodingType.UTF8,
-        });
-      } else {
-        const html = markdownToHtml(latestContent, {
-          background: palette.background,
-          text: palette.text,
-          muted: palette.textSoft,
-          border: palette.border,
-          accent: palette.primary,
-          panel: palette.panel,
-          title: safeBaseName,
-        });
-        const printResult = await Print.printToFileAsync({ html });
-        targetUri = `${EXPORTS_DIR}${safeBaseName}.pdf`;
-        mimeType = "application/pdf";
-        await FileSystem.copyAsync({
-          from: printResult.uri,
-          to: targetUri,
-        });
-      }
+      const artifact = await prepareExportArtifact();
+      if (!artifact) return;
 
       const available = await Sharing.isAvailableAsync();
       if (!available) {
-        Alert.alert("已导出", `文件已保存到 ${exportFormat.toUpperCase()} 导出目录。`);
+        Alert.alert("无法分享", "当前设备不支持系统分享，请使用导出到文件夹。");
         return;
       }
 
-      await Sharing.shareAsync(targetUri, {
-        mimeType,
+      await Sharing.shareAsync(artifact.tempUri, {
+        mimeType: artifact.mimeType,
         dialogTitle: "导出 TinyMD 文档",
       });
       setExportOpen(false);
     } catch (error) {
-      console.error("Export failed", error);
-      Alert.alert("导出失败", "没有成功生成导出文件。");
+      console.error("Share export failed", error);
+      Alert.alert("导出失败", "没有成功生成分享文件。");
+    }
+  }
+
+  async function exportDocumentToDirectory() {
+    if (!selectedDoc) return;
+    if (Platform.OS !== "android") {
+      shareExportDocument();
+      return;
+    }
+
+    try {
+      const permissions =
+        await FileSystem.StorageAccessFramework.requestDirectoryPermissionsAsync();
+      if (!permissions.granted || !permissions.directoryUri) return;
+
+      const artifact = await prepareExportArtifact();
+      if (!artifact) return;
+      const destinationUri = await FileSystem.StorageAccessFramework.createFileAsync(
+        permissions.directoryUri,
+        `${artifact.safeBaseName}.${artifact.extension}`,
+        artifact.mimeType
+      );
+
+      const encoding = artifact.extension === "md"
+        ? FileSystem.EncodingType.UTF8 : FileSystem.EncodingType.Base64;
+      const data = artifact.extension === "md"
+        ? selectedDoc.content : await FileSystem.readAsStringAsync(artifact.tempUri, { encoding });
+      await FileSystem.StorageAccessFramework.writeAsStringAsync(destinationUri, data, { encoding });
+      await FileSystem.deleteAsync(artifact.tempUri, { idempotent: true })
+        .catch(error => console.warn("Export cache cleanup failed", error));
+
+      setExportOpen(false);
+      Alert.alert("已导出", "文件已保存到你选择的系统目录。");
+    } catch (error) {
+      console.error("Directory export failed", error);
+      Alert.alert(
+        "导出失败",
+        "没有成功写入所选目录。若存在同名文件，请尝试更换文件名后再导出。"
+      );
     }
   }
 
@@ -521,6 +583,7 @@ export default function App() {
     const nextDoc: MarkdownDocument = {
       id: `doc-${Date.now()}`,
       title: baseTitle,
+      category: filter || undefined,
       content: "# 新文档\n\n从这里开始写。",
       excerpt: "从这里开始写。",
       updatedAt: new Date().toISOString(),
@@ -537,85 +600,72 @@ export default function App() {
     setManageOpen(true);
   }
 
-  async function deleteDocument(docId: string) {
-    const target = documents.find((doc) => doc.id === docId);
-    if (!target) return;
-    try {
-      if (target.storageUri) {
-        const info = await FileSystem.getInfoAsync(target.storageUri);
-        if (info.exists) {
-          await FileSystem.deleteAsync(target.storageUri, { idempotent: true });
-        }
-      }
-      const remaining = documents.filter((doc) => doc.id !== docId);
-      setDocuments(remaining.length ? remaining : sampleDocuments);
-      setManageOpen(false);
-      const nextDoc = remaining[0] ?? sampleDocuments[0];
-      if (nextDoc) {
-        openDocument(nextDoc, activeTab === "reader" ? "reader" : "recent");
-      }
-      setRenameOpen(false);
-    } catch (error) {
-      console.error("Delete failed", error);
-      Alert.alert("删除失败", "没有成功移除这个文件。");
-    }
+  function deleteDocument(docId: string) {
+    Alert.alert("删除文档", "确定删除「" + manageDocTitle + "」吗？", [
+      { text: "取消", style: "cancel" },
+      { text: "删除", style: "destructive", onPress: () => {
+        const remaining = documents.filter(doc => doc.id !== docId);
+        setDocuments(remaining.length ? remaining : sampleDocuments);
+        setManageOpen(false);
+        if (docId === selectedId) openDocument(remaining[0] ?? sampleDocuments[0], "recent");
+      } },
+    ]);
   }
 
-  async function renameDocument() {
-    const target = documents.find((doc) => doc.id === manageDocId);
-    const nextTitleBase = sanitizeFileName(renameValue);
-    if (!target || !nextTitleBase) return;
-    const nextTitle = nextTitleBase.toLowerCase().endsWith(".md")
-      ? nextTitleBase
-      : `${nextTitleBase}.md`;
-
-    try {
-      let nextStorageUri = target.storageUri;
-      if (target.storageUri) {
-        const currentInfo = await FileSystem.getInfoAsync(target.storageUri);
-        if (currentInfo.exists) {
-          await ensureDocsDir();
-          nextStorageUri = `${DOCUMENTS_DIR}${slugify(nextTitle) || "document"}-${target.id}.md`;
-          if (nextStorageUri !== target.storageUri) {
-            await FileSystem.moveAsync({
-              from: target.storageUri,
-              to: nextStorageUri,
-            });
-          }
-        }
-      }
-
-      setDocuments((current) =>
-        current.map((doc) =>
-          doc.id === manageDocId
-            ? {
-                ...doc,
-                title: nextTitle,
-                updatedAt: new Date().toISOString(),
-                storageUri: nextStorageUri,
-              }
-            : doc
-        )
-      );
-      if (selectedId === manageDocId) {
-        setExportName(stripExtension(nextTitle));
-      }
-      setManageOpen(false);
-      setRenameOpen(false);
-    } catch (error) {
-      console.error("Rename failed", error);
-      Alert.alert("重命名失败", "没有成功更新这个文件名。");
-    }
+  function renameDocument() {
+    const title = normalizeImportedTitle(sanitizeFileName(renameValue));
+    setDocuments(current => current.map(doc => doc.id === manageDocId
+      ? { ...doc, title, updatedAt: new Date().toISOString() }
+      : doc));
+    if (selectedId === manageDocId) setExportName(stripExtension(title));
+    setRenameOpen(false);
   }
 
-  const styles = useMemo(() => createStyles(palette, topInset), [palette, topInset]);
+  function assignCategory(category?: string) {
+    setDocuments(current => current.map(doc => doc.id === manageDocId ? { ...doc, category } : doc));
+    setCategoryMode(null);
+  }
+
+  function replaceCategory(name?: string) {
+    setCategories(current => name
+      ? current.map(item => item === editingCategory ? name : item)
+      : current.filter(item => item !== editingCategory));
+    setDocuments(current => current.map(doc =>
+      doc.category === editingCategory ? { ...doc, category: name } : doc));
+    if (filter === editingCategory) setFilter(name ?? null);
+    setCategoryMode(null);
+  }
+
+  function submitCategory(value: string) {
+    const name = value.trim();
+    if (!name || ["全部", "全部分类", "未分类", ...categories.filter(item =>
+      categoryMode !== "rename" || item !== editingCategory
+    )].some(item => item.toLowerCase() === name.toLowerCase())) {
+      Alert.alert("请输入有效且不重复的分类名");
+      return;
+    }
+    if (categoryMode === "rename") {
+      replaceCategory(name);
+      return;
+    }
+    setCategories(current => [...current, name]);
+    if (categoryMode === "assign") assignCategory(name);
+    else setFilter(name);
+    setCategoryMode(null);
+  }
+
+  const styles = useMemo(() => createStyles(palette, topInset, stacked), [palette, topInset, stacked]);
 
   if (!ready) {
     return (
       <SafeAreaView style={[styles.app, styles.centered]}>
         <StatusBar barStyle={themeMode === "dark" ? "light-content" : "dark-content"} />
         <Text style={styles.loadingTitle}>TinyMD</Text>
-        <Text style={styles.loadingText}>正在载入文档与主题设置…</Text>
+        <Text style={styles.loadingText}>{loadFailed ? "读取失败，原有数据已保留。" : "正在载入文档与主题设置…"}</Text>
+        {loadFailed && <ActionButton label="重新读取" palette={palette} onPress={() => {
+          setLoadFailed(false);
+          setAttempt(value => value + 1);
+        }} />}
       </SafeAreaView>
     );
   }
@@ -623,18 +673,23 @@ export default function App() {
   return (
     <Animated.View style={[styles.app, { opacity: themeFade }]}>
       <StatusBar barStyle={themeMode === "dark" ? "light-content" : "dark-content"} />
-      <ExpoStatusBar style={themeMode === "dark" ? "light" : "dark"} />
 
       <View style={styles.header}>
-        <View>
-          <Text style={styles.headerTitle}>TinyMD</Text>
-          <Text style={styles.headerSubtitle}>轻量 Markdown 工作区</Text>
-        </View>
+        <Text style={styles.headerTitle}>Tiny<Text style={{ color: palette.primaryStrong }}>MD</Text></Text>
         <View style={styles.headerActions}>
-          <ActionButton label="导入" onPress={importDocument} palette={palette} primary prominence="toolbar" />
-          <ActionButton label="新建" onPress={createBlankDocument} palette={palette} prominence="toolbar" />
+          <Pressable accessibilityRole="button" style={styles.headerButton} onPress={importDocument}>
+            <Text style={styles.headerButtonText}>导入</Text>
+          </Pressable>
+          <Pressable accessibilityRole="button" style={styles.headerButton}
+            onPress={() => { Keyboard.dismiss(); setExportOpen(true); }}>
+            <Text style={styles.headerButtonText}>导出</Text>
+          </Pressable>
+          <ActionButton label="新建" onPress={createBlankDocument} palette={palette} primary prominence="toolbar" />
         </View>
       </View>
+      {saveStatus.startsWith("保存失败") && (
+        <Text style={styles.actionSheetButtonDangerText} onPress={() => persist()}>{saveStatus}</Text>
+      )}
 
       <View style={styles.tabRow}>
         {[
@@ -648,6 +703,8 @@ export default function App() {
           return (
             <Pressable
               key={key}
+              accessibilityRole="tab"
+              accessibilityState={{ selected: active }}
               onPress={() => setActiveTab(current)}
               style={[styles.tabButton, active && styles.tabButtonActive]}
             >
@@ -661,80 +718,85 @@ export default function App() {
         <ScrollView
           style={styles.screen}
           contentContainerStyle={styles.scrollContent}
+          keyboardShouldPersistTaps="handled"
           showsVerticalScrollIndicator={false}
         >
           <View style={styles.toolbarRow}>
-            <TextInput
-              value={searchQuery}
-              onChangeText={setSearchQuery}
-              placeholder="搜索标题或内容"
-              placeholderTextColor={palette.textSoft}
-              style={styles.searchInput}
-            />
+            <View style={styles.searchBar}>
+              <View style={styles.lens}><View style={styles.handle} /></View>
+              <SingleLineField palette={palette} search value={searchQuery} onChangeText={setSearchQuery}
+                placeholder={stacked ? "搜索文档" : "搜索标题或内容"} accessibilityLabel="搜索标题或内容" />
+            </View>
             <View style={styles.modeSwitch}>
-              <MiniToggle
-                label="列表"
-                active={recentViewMode === "list"}
-                onPress={() => setRecentViewMode("list")}
-                palette={palette}
-              />
-              <MiniToggle
-                label="窗口"
-                active={recentViewMode === "preview"}
-                onPress={() => setRecentViewMode("preview")}
-                palette={palette}
-              />
+              {(["list", "preview"] as const).map(mode => {
+                const active = recentViewMode === mode;
+                const backgroundColor = active ? palette.primaryStrong : palette.textSoft;
+                return (
+                  <Pressable key={mode} accessibilityRole="button"
+                    accessibilityLabel={mode === "list" ? "列表" : "窗口"}
+                    accessibilityState={{ selected: active }}
+                    style={[styles.modeButton, active && styles.modeActive]}
+                    onPress={() => setRecentViewMode(mode)}>
+                    <View style={styles.modeIcon}>
+                      {Array.from({ length: mode === "list" ? 3 : 4 }, (_, i) => (
+                        <View key={i} style={[mode === "list" ? styles.iconLine : styles.iconSquare, { backgroundColor }]} />
+                      ))}
+                    </View>
+                  </Pressable>
+                );
+              })}
             </View>
           </View>
-
-          {recentViewMode === "list" ? (
-            <View style={styles.listColumn}>
-              {filteredDocs.map((doc) => (
-                <Pressable
-                  key={doc.id}
-                  onPress={() => openDocument(doc)}
-                  onLongPress={() => promptManageDocument(doc)}
-                  style={[
-                    styles.docRow,
-                    selectedId === doc.id && styles.docRowSelected,
-                  ]}
-                >
-                  <View style={styles.docMark}>
-                    <Text style={styles.docMarkText}>MD</Text>
-                  </View>
-                  <View style={styles.docCopy}>
-                    <Text style={styles.docTitle} numberOfLines={1}>
-                      {doc.title}
-                    </Text>
-                    <Text style={styles.docExcerpt} numberOfLines={2}>
-                      {doc.excerpt}
-                    </Text>
-                  </View>
-                  <Text style={styles.docTime}>{formatTime(doc.updatedAt)}</Text>
-                </Pressable>
-              ))}
-            </View>
+          <View style={styles.libraryActions}>
+            <Pressable accessibilityRole="button" accessibilityHint="选择或管理分类"
+              style={styles.filterButton} onPress={() => setCategoryMode("filter")}>
+              <Text style={styles.filterLabel}>{filter === null ? "全部分类" : filter || "未分类"}</Text>
+              <View style={styles.chevron} />
+            </Pressable>
+            <Text style={styles.docTime}>{filteredDocs.length} 篇</Text>
+          </View>
+          {!filteredDocs.length ? (
+            <EmptyState title={deferredQuery.trim() ? "没有匹配的文档" : "这里还没有文档"}
+              body={deferredQuery.trim() ? "试试其他关键词或分类" : "长按文档可更改分类，也可以直接新建或导入。"}
+              palette={palette} />
           ) : (
-            <View style={styles.previewGrid}>
-              {filteredDocs.map((doc) => (
-                <Pressable
-                  key={doc.id}
-                  onPress={() => openDocument(doc)}
-                  onLongPress={() => promptManageDocument(doc)}
-                  style={[
-                    styles.previewCard,
-                    selectedId === doc.id && styles.previewCardSelected,
-                  ]}
-                >
-                  <Text style={styles.previewCardTitle} numberOfLines={2}>
-                    {doc.title}
-                  </Text>
-                  <Text style={styles.previewCardText} numberOfLines={5}>
-                    {doc.excerpt}
-                  </Text>
-                  <Text style={styles.previewCardTime}>{formatTime(doc.updatedAt)}</Text>
-                </Pressable>
-              ))}
+            <View style={recentViewMode === "list" ? styles.listColumn : styles.previewGrid}>
+              {filteredDocs.map(doc => {
+                const list = recentViewMode === "list";
+                const selected = selectedId === doc.id;
+                const compact = list && !stacked;
+                const title = stripExtension(doc.title) || doc.title;
+                const summary = doc.excerpt.startsWith(title) ? doc.excerpt.slice(title.length).trim() : doc.excerpt;
+                return (
+                  <Pressable key={doc.id} accessibilityRole="button" accessibilityState={{ selected }} accessibilityHint="长按管理文档"
+                    onPress={() => openDocument(doc)} onLongPress={() => promptManageDocument(doc)}
+                    style={({ pressed }) => [
+                      list ? styles.docRow : styles.previewCard,
+                      pressed && { backgroundColor: palette.backgroundSoft },
+                    ]}>
+                    <View style={styles.docCopy}>
+                      <View style={styles.titleLine}>
+                        <Text style={[styles.docTitle, selected && styles.selectedTitle]} numberOfLines={stacked ? undefined : 2}>{title}</Text>
+                        {compact && <Text style={styles.docTime}>{formatTime(doc.updatedAt)}</Text>}
+                      </View>
+                      {(!!summary || (compact && !!doc.category)) && (
+                        <Text style={styles.docExcerpt} numberOfLines={list ? 2 : 4}>
+                          {compact && !!doc.category && (
+                            <Text style={styles.docCategory}>{doc.category}{summary ? "  ·  " : ""}</Text>
+                          )}
+                          {summary}
+                        </Text>
+                      )}
+                      {!compact && (
+                        <View style={styles.docMeta}>
+                          {!!doc.category && <Text style={styles.docCategory}>{doc.category}</Text>}
+                          <Text style={styles.docTime}>{formatTime(doc.updatedAt)}</Text>
+                        </View>
+                      )}
+                    </View>
+                  </Pressable>
+                );
+              })}
             </View>
           )}
         </ScrollView>
@@ -744,13 +806,10 @@ export default function App() {
         <KeyboardAvoidingView
           style={styles.screen}
           behavior={Platform.OS === "ios" ? "padding" : "height"}
-          keyboardVerticalOffset={topInset + 18}
+          keyboardVerticalOffset={Platform.OS === "ios" ? topInset + 18 : 0}
         >
           <ScrollView
-            contentContainerStyle={[
-              styles.scrollContent,
-              editorMode === "source" && { paddingBottom: keyboardHeight + 28 },
-            ]}
+            contentContainerStyle={styles.scrollContent}
             showsVerticalScrollIndicator={false}
             keyboardShouldPersistTaps="handled"
           >
@@ -760,7 +819,7 @@ export default function App() {
                   <View style={styles.docHeaderCopy}>
                     <Text style={styles.editorTitle}>{selectedDoc.title}</Text>
                     <Text style={styles.editorMeta}>
-                      最后修改 {formatTime(selectedDoc.updatedAt)} · {selectedDoc.storageUri ? "本地已保存" : "示例文档"}
+                      最后修改 {formatTime(selectedDoc.updatedAt)} · {saveStatus}
                     </Text>
                   </View>
                   <View style={styles.docHeaderActions}>
@@ -776,10 +835,25 @@ export default function App() {
                       onPress={() => setEditorMode("source")}
                       palette={palette}
                     />
+                    {editorMode === "source" && (
+                      <MiniToggle label="工具" active={showTools} palette={palette} onPress={() => setShowTools(!showTools)} />
+                    )}
                   </View>
                 </View>
 
-                <View style={styles.formatRow}>
+                {editorMode === "source" && showTools && (
+                <ScrollView horizontal showsHorizontalScrollIndicator={false}
+                  keyboardShouldPersistTaps="handled" contentContainerStyle={styles.categoryRow}>
+
+                    {(["undo", "redo"] as const).map(direction => (
+                      <Pressable key={direction} disabled={!history.current[direction].length}
+                        onPress={() => stepHistory(direction)}
+                        style={[styles.formatButton, !history.current[direction].length && { opacity: 0.4 }]}>
+                        <Text style={styles.formatButtonText}>{direction === "undo" ? "撤销" : "重做"}</Text>
+                      </Pressable>
+                    ))}
+                    <MiniToggle label="查找" active={finding} palette={palette} onPress={() => setFinding(!finding)} />
+
                   {([
                     ["H1", "h1"],
                     ["引用", "quote"],
@@ -799,7 +873,21 @@ export default function App() {
                       <Text style={styles.formatButtonText}>{label}</Text>
                     </Pressable>
                   ))}
-                </View>
+                </ScrollView>
+                )}
+                {showTools && finding && editorMode === "source" && (
+                  <View style={styles.formatRow}>
+                    <SingleLineField palette={palette} style={stacked ? { width: "100%" } : { flex: 1 }} value={needle} onChangeText={setNeedle}
+                      placeholder="查找内容" onSubmitEditing={() => findText("next")} />
+                    <SingleLineField palette={palette} style={stacked ? { width: "100%" } : { flex: 1 }} value={replacement} onChangeText={setReplacement}
+                      placeholder="替换为" />
+                    <View style={[styles.formatRow, { width: "100%" }]}>
+                      {([["next", "下一个"], ["replace", "替换"], ["all", "全部替换"]] as const).map(([action, label]) => (
+                        <MiniToggle key={action} label={label} active={false} palette={palette} onPress={() => findText(action)} />
+                      ))}
+                    </View>
+                  </View>
+                )}
 
                 <View style={styles.editorSurface}>
                   {editorMode === "rendered" ? (
@@ -812,59 +900,31 @@ export default function App() {
                       panel={palette.backgroundSoft}
                     />
                   ) : (
-                    <TextInput
-                      multiline
-                      value={draftContent}
-                      onChangeText={setDraftContent}
-                      onSelectionChange={handleSelectionChange}
-                      selection={selection}
-                      style={styles.editorInput}
-                      placeholder="开始写 Markdown…"
-                      placeholderTextColor={palette.textSoft}
-                      textAlignVertical="top"
-                    />
+                    <View>
+                      {!draftContent && (
+                        <Text pointerEvents="none" accessible={false} importantForAccessibility="no"
+                          style={styles.editorHint}>开始写 Markdown…</Text>
+                      )}
+                      <TextInput
+                        ref={editorInput}
+                        multiline
+                        value={draftContent}
+                        onChangeText={text => setDraftContent(text, true)}
+                        onSelectionChange={handleSelectionChange}
+                        selection={selection}
+                        style={styles.editorInput}
+                        accessibilityLabel="Markdown 源码"
+                        underlineColorAndroid="transparent"
+                        textAlignVertical="top"
+                      />
+                    </View>
                   )}
                 </View>
 
                 <View style={styles.footerActions}>
-                  <ActionButton label="保存" onPress={saveDocument} palette={palette} primary />
-                  <ActionButton
-                    label={exportOpen ? "收起导出" : "导出"}
-                    onPress={() => setExportOpen((current) => !current)}
-                    palette={palette}
-                  />
+                  <ActionButton label="保存" onPress={() => persist(true)} palette={palette} primary />
+                  <ActionButton label="导出" onPress={() => setExportOpen(true)} palette={palette} />
                 </View>
-
-                {exportOpen ? (
-                  <View style={styles.exportCard}>
-                    <Text style={styles.exportTitle}>导出文件</Text>
-                    <TextInput
-                      value={exportName}
-                      onChangeText={setExportName}
-                      placeholder="输入文件名"
-                      placeholderTextColor={palette.textSoft}
-                      style={styles.exportInput}
-                    />
-                    <View style={styles.exportFormatRow}>
-                      <MiniToggle
-                        label="MD"
-                        active={exportFormat === "md"}
-                        onPress={() => setExportFormat("md")}
-                        palette={palette}
-                      />
-                      <MiniToggle
-                        label="PDF"
-                        active={exportFormat === "pdf"}
-                        onPress={() => setExportFormat("pdf")}
-                        palette={palette}
-                      />
-                    </View>
-                    <View style={styles.exportActions}>
-                      <ActionButton label="取消" onPress={() => setExportOpen(false)} palette={palette} />
-                      <ActionButton label="确认导出" onPress={exportDocument} palette={palette} primary />
-                    </View>
-                  </View>
-                ) : null}
               </>
             ) : (
               <EmptyState
@@ -888,7 +948,7 @@ export default function App() {
               <View style={styles.readerSurface}>
                 <View style={styles.readerHeader}>
                   <Text style={styles.readerTitle}>{stripExtension(selectedDoc.title)}</Text>
-                  <Text style={styles.readerMetaTitle}>{selectedDoc.title}</Text>
+
                 </View>
                 <SimpleMarkdown
                   content={readerContent}
@@ -928,10 +988,7 @@ export default function App() {
                 return (
                   <Pressable
                     key={mode}
-                    onPress={() => {
-                      LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
-                      setThemeMode(mode);
-                    }}
+                    onPress={() => setThemeMode(mode)}
                     style={[styles.themeCard, active && styles.themeCardActive]}
                   >
                     <Text style={[styles.themeCardTitle, active && styles.themeCardTitleActive]}>
@@ -960,20 +1017,58 @@ export default function App() {
             onPress={() => Linking.openURL(PROJECT_URL).catch(() => undefined)}
           >
             <Image
-              source={{ uri: GITHUB_MARK_URL }}
+              source={{ uri: githubMarkUrl }}
               style={styles.projectFooterIcon}
             />
             <Text style={styles.projectFooterText}>Made by TTZW1001</Text>
           </Pressable>
         </ScrollView>
       ) : null}
+      <Modal transparent visible={exportOpen} animationType="fade" onRequestClose={() => setExportOpen(false)}>
+        <InputDialog cardStyle={styles.exportCard}>
+          <Text style={styles.exportTitle}>导出文件</Text>
+          <Text style={styles.exportHint}>
+            当前文档 · {selectedDoc?.title}
+          </Text>
+          <SingleLineField
+            palette={palette}
+            value={exportName}
+            onChangeText={setExportName}
+            placeholder="输入文件名"
+          />
+          <View style={styles.exportFormatRow}>
+            <MiniToggle
+              label="MD"
+              active={exportFormat === "md"}
+              onPress={() => setExportFormat("md")}
+              palette={palette}
+            />
+            <MiniToggle
+              label="PDF"
+              active={exportFormat === "pdf"}
+              onPress={() => setExportFormat("pdf")}
+              palette={palette}
+            />
+          </View>
+          <View style={styles.exportActions}>
+            <ActionButton label="取消" onPress={() => setExportOpen(false)} palette={palette} />
+            <ActionButton label="分享" onPress={shareExportDocument} palette={palette} />
+            <ActionButton
+              label="导出到文件夹"
+              onPress={exportDocumentToDirectory}
+              palette={palette}
+              primary
+            />
+          </View>
+        </InputDialog>
+      </Modal>
       <Modal
         transparent
         visible={manageOpen}
         animationType="fade"
         onRequestClose={() => setManageOpen(false)}
       >
-        <View style={styles.modalScrim}>
+        <ScrollView contentContainerStyle={styles.modalScrim} keyboardShouldPersistTaps="handled">
           <View style={styles.actionSheetCard}>
             <Text style={styles.modalTitle}>{manageDocTitle}</Text>
             <Text style={styles.modalSubtitle}>选择操作</Text>
@@ -990,6 +1085,16 @@ export default function App() {
               </Pressable>
               <Pressable
                 style={styles.actionSheetButton}
+                onPress={() => {
+                  setCategoryName("");
+                  setManageOpen(false);
+                  setCategoryMode("assign");
+                }}
+              >
+                <Text style={styles.actionSheetButtonText}>移动到分类</Text>
+              </Pressable>
+              <Pressable
+                style={styles.actionSheetButton}
                 onPress={() => deleteDocument(manageDocId)}
               >
                 <Text style={styles.actionSheetButtonDangerText}>删除</Text>
@@ -1002,7 +1107,7 @@ export default function App() {
               </Pressable>
             </View>
           </View>
-        </View>
+        </ScrollView>
       </Modal>
       <Modal
         transparent
@@ -1010,25 +1115,153 @@ export default function App() {
         animationType="fade"
         onRequestClose={() => setRenameOpen(false)}
       >
-        <View style={styles.modalScrim}>
+        <InputDialog cardStyle={styles.modalCard}>
+          <Text style={styles.modalTitle}>重命名文件</Text>
+          <SingleLineField
+            palette={palette}
+            value={renameValue}
+            onChangeText={setRenameValue}
+            placeholder="输入新的文件名"
+            autoFocus
+          />
+          <View style={styles.modalActions}>
+            <ActionButton label="取消" onPress={() => setRenameOpen(false)} palette={palette} />
+            <ActionButton label="保存" onPress={renameDocument} palette={palette} primary />
+          </View>
+        </InputDialog>
+      </Modal>
+      <Modal transparent visible={categoryMode === "filter"} animationType="fade" onRequestClose={() => setCategoryMode(null)}>
+        <ScrollView contentContainerStyle={styles.modalScrim}>
           <View style={styles.modalCard}>
-            <Text style={styles.modalTitle}>重命名文件</Text>
-            <TextInput
-              value={renameValue}
-              onChangeText={setRenameValue}
-              placeholder="输入新的文件名"
-              placeholderTextColor={palette.textSoft}
-              style={styles.modalInput}
-              autoFocus
-            />
+            <Text style={styles.modalTitle}>选择分类</Text>
+            <Text style={styles.modalSubtitle}>长按自建分类可改名或删除</Text>
+            {[null, "", ...categories].map(category => (
+              <Pressable key={category ?? "全部"} accessibilityRole="button"
+                accessibilityState={{ selected: filter === category }}
+                style={[styles.actionSheetButton, filter === category && styles.actionSheetButtonPrimary]}
+                onPress={() => { setFilter(category); setCategoryMode(null); }}
+                onLongPress={category ? () => {
+                  setEditingCategory(category);
+                  setCategoryName(category);
+                  setCategoryMode("rename");
+                } : undefined}>
+                <Text style={filter === category ? styles.actionSheetButtonPrimaryText : styles.actionSheetButtonText}>
+                  {category === null ? "全部分类" : category || "未分类"}
+                </Text>
+              </Pressable>
+            ))}
             <View style={styles.modalActions}>
-              <ActionButton label="取消" onPress={() => setRenameOpen(false)} palette={palette} />
-              <ActionButton label="保存" onPress={renameDocument} palette={palette} primary />
+              <ActionButton label="取消" palette={palette} onPress={() => setCategoryMode(null)} />
+              <ActionButton label="新建分类" primary palette={palette} onPress={() => {
+                setCategoryName("");
+                setCategoryMode("create");
+              }} />
             </View>
           </View>
-        </View>
+        </ScrollView>
+      </Modal>
+      <Modal transparent visible={categoryMode !== null && categoryMode !== "filter"} animationType="fade" onRequestClose={() => setCategoryMode(null)}>
+        <InputDialog cardStyle={styles.modalCard}>
+          <Text style={styles.modalTitle}>
+            {categoryMode === "assign" ? "移动到分类" : categoryMode === "rename" ? "管理分类" : "新建分类"}
+          </Text>
+          {categoryMode === "assign" ? (
+
+              <View style={styles.modalActions}>
+                {["", ...categories].map(name => (
+                  <MiniToggle key={name} label={name || "未分类"} palette={palette}
+                    active={(documents.find(doc => doc.id === manageDocId)?.category ?? "") === name}
+                    onPress={() => assignCategory(name || undefined)} />
+                ))}
+              </View>
+          ) : <Text style={styles.modalSubtitle}>长按分类可重命名或删除，长按文档可更改分类。</Text>}
+          <SingleLineField palette={palette} value={categoryName} onChangeText={setCategoryName}
+            maxLength={24} placeholder="输入分类名"
+            autoFocus={categoryMode !== "assign"} onSubmitEditing={event => submitCategory(event.nativeEvent.text)} />
+          <View style={styles.modalActions}>
+            {categoryMode === "rename" && (
+              <ActionButton label="删除分类" palette={palette} onPress={() =>
+                Alert.alert("删除分类", "此分类下的文档将保留在「未分类」中。", [
+                  { text: "取消", style: "cancel" },
+                  { text: "删除", style: "destructive", onPress: () => replaceCategory() },
+                ])} />
+            )}
+            <ActionButton label="取消" palette={palette} onPress={() => setCategoryMode(null)} />
+            <ActionButton label={categoryMode === "assign" ? "新建并移入" : "确定"} primary palette={palette} onPress={() => submitCategory(categoryName)} />
+          </View>
+        </InputDialog>
       </Modal>
     </Animated.View>
+  );
+}
+
+function InputDialog({ children, cardStyle }: {
+  children: React.ReactNode;
+  cardStyle: React.ComponentProps<typeof View>["style"];
+}) {
+  const { height } = useWindowDimensions();
+  const [cardHeight, setCardHeight] = useState(0);
+  const [availableHeight, setAvailableHeight] = useState(height);
+  // Keep the resting position until the keyboard actually overlaps the card.
+  const paddingTop = Math.max(16, Math.min((height - cardHeight) / 2, availableHeight - cardHeight - 16));
+  return (
+    <KeyboardAvoidingView behavior="padding" style={localStyles.dialogBackdrop}>
+      <ScrollView
+        keyboardShouldPersistTaps="handled"
+        onLayout={event => setAvailableHeight(event.nativeEvent.layout.height)}
+        contentContainerStyle={[localStyles.dialogContent, cardHeight > 0 && { paddingTop, justifyContent: "flex-start" }]}
+      >
+        <View style={cardStyle} onLayout={event => setCardHeight(event.nativeEvent.layout.height)}>
+          {children}
+        </View>
+      </ScrollView>
+    </KeyboardAvoidingView>
+  );
+}
+
+type SingleLineProps = Pick<React.ComponentProps<typeof TextInput>,
+  "onChangeText" | "autoFocus" | "maxLength" | "onSubmitEditing" | "accessibilityLabel"> & {
+  value: string;
+  placeholder: string;
+  palette: Palette;
+  search?: boolean;
+  style?: React.ComponentProps<typeof View>["style"];
+};
+
+function SingleLineField({
+  value, placeholder, palette, search, style, accessibilityLabel, ...input
+}: SingleLineProps) {
+  const fontSize = search ? 15 : 14;
+  // Keep the hint in layout to reserve a full line even when empty.
+  // Only the native input paints the value, so focus never switches text baselines.
+  return (
+    <View style={[
+      localStyles.field,
+      search ? { flex: 1, minHeight: 46 } : {
+        borderWidth: 1, borderRadius: 2, borderColor: palette.border, backgroundColor: palette.background,
+      },
+      style,
+    ]}>
+      <TextInput
+        {...input}
+        value={value}
+        accessibilityLabel={accessibilityLabel ?? placeholder}
+        underlineColorAndroid="transparent"
+        textAlignVertical="center"
+        style={[localStyles.fieldInput, {
+          fontSize, paddingHorizontal: search ? 0 : 12,
+          color: palette.text,
+        }]}
+      />
+      <View pointerEvents="none" accessibilityElementsHidden importantForAccessibility="no-hide-descendants"
+        style={[localStyles.fieldDisplay, { paddingHorizontal: search ? 0 : 12 }]}>
+        <Text numberOfLines={1} style={{
+          fontSize, includeFontPadding: true, color: palette.textSoft, opacity: value ? 0 : 1,
+        }}>
+          {placeholder}
+        </Text>
+      </View>
+    </View>
   );
 }
 
@@ -1051,14 +1284,15 @@ function ActionButton({
       style={[
         prominence === "toolbar" ? localStyles.toolbarActionButton : localStyles.actionButton,
         {
-          borderColor: primary ? palette.primary : palette.border,
-          backgroundColor: primary ? palette.primary : prominence === "toolbar" ? palette.backgroundSoft : palette.panel,
+          borderColor: primary ? palette.buttonFill : palette.border,
+          backgroundColor: primary ? palette.buttonFill : prominence === "toolbar" ? palette.backgroundSoft : palette.panel,
         },
       ]}
     >
       <Text
         style={[
           localStyles.actionButtonText,
+          prominence === "toolbar" && localStyles.toolbarActionText,
           { color: primary ? palette.primaryText : palette.text },
         ]}
       >
@@ -1069,6 +1303,7 @@ function ActionButton({
 }
 
 function MiniToggle({
+  onLongPress,
   label,
   active,
   onPress,
@@ -1076,17 +1311,19 @@ function MiniToggle({
 }: {
   label: string;
   active: boolean;
+  onLongPress?: () => void;
   onPress: () => void;
   palette: Palette;
 }) {
   return (
     <Pressable
       onPress={onPress}
+      onLongPress={onLongPress}
       style={[
         localStyles.miniToggle,
         {
-          borderColor: active ? palette.primary : palette.border,
-          backgroundColor: active ? palette.primary : palette.panel,
+          borderColor: active ? palette.buttonFill : palette.border,
+          backgroundColor: active ? palette.buttonFill : palette.panel,
         },
       ]}
     >
@@ -1120,6 +1357,14 @@ function EmptyState({
 }
 
 const localStyles = StyleSheet.create({
+  dialogBackdrop: { flex: 1, backgroundColor: "rgba(0,0,0,0.18)" },
+  dialogContent: { flexGrow: 1, justifyContent: "center", paddingVertical: 16, paddingHorizontal: 18 },
+  field: { minHeight: 44 },
+  fieldDisplay: { flexGrow: 1, paddingVertical: 9, justifyContent: "center" },
+  fieldInput: {
+    ...StyleSheet.absoluteFillObject, paddingVertical: 0,
+    includeFontPadding: true, backgroundColor: "transparent",
+  },
   actionButton: {
     minHeight: 40,
     minWidth: 72,
@@ -1130,19 +1375,24 @@ const localStyles = StyleSheet.create({
     borderRadius: 2,
   },
   toolbarActionButton: {
-    minHeight: 52,
-    minWidth: 108,
-    paddingHorizontal: 18,
+    minHeight: 42,
+    minWidth: 68,
+    paddingHorizontal: 12,
+    paddingVertical: 5,
     justifyContent: "center",
     alignItems: "center",
     borderWidth: 1,
     borderRadius: 3,
+  },
+  toolbarActionText: {
+    fontSize: 16,
   },
   actionButtonText: {
     fontSize: 13,
     fontWeight: "700",
   },
   miniToggle: {
+    paddingVertical: 4,
     minHeight: 34,
     minWidth: 56,
     paddingHorizontal: 10,
@@ -1171,7 +1421,7 @@ const localStyles = StyleSheet.create({
   },
 });
 
-function createStyles(palette: Palette, topInset: number) {
+function createStyles(palette: Palette, topInset: number, stacked: boolean) {
   return StyleSheet.create({
     app: {
       flex: 1,
@@ -1194,169 +1444,77 @@ function createStyles(palette: Palette, topInset: number) {
       fontSize: 14,
     },
     header: {
-      gap: 10,
-      marginBottom: 12,
+      flexDirection: "row", alignItems: "center", justifyContent: "space-between",
+      flexWrap: "wrap", gap: 6, paddingVertical: 9,
     },
-    headerTitle: {
-      color: palette.text,
-      fontSize: 28,
-      fontWeight: "800",
-      letterSpacing: -0.6,
-    },
-    headerSubtitle: {
-      color: palette.textSoft,
-      fontSize: 12,
-      marginTop: 4,
-    },
-    headerActions: {
-      flexDirection: "row",
-      gap: 8,
-      alignSelf: "flex-start",
-      marginTop: 4,
-    },
+    headerTitle: { color: palette.text, fontSize: 23, fontWeight: "800", letterSpacing: -0.8 },
+    headerActions: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8, marginLeft: "auto" },
+    headerButton: { minHeight: 44, paddingHorizontal: 7, justifyContent: "center" },
+    headerButtonText: { color: palette.primaryStrong, fontSize: 16, fontWeight: "600" },
     tabRow: {
-      flexDirection: "row",
-      gap: 8,
-      marginBottom: 12,
+      flexDirection: "row", borderBottomWidth: 1, borderColor: palette.border, marginBottom: 17,
     },
     tabButton: {
-      flex: 1,
-      minHeight: 38,
-      justifyContent: "center",
-      alignItems: "center",
-      borderWidth: 1,
-      borderColor: palette.border,
-      backgroundColor: palette.panel,
-      borderRadius: 2,
+      flex: 1, minHeight: 44, paddingVertical: 8, justifyContent: "center", alignItems: "center",
+      borderBottomWidth: 2, borderColor: "transparent", marginBottom: -1,
     },
-    tabButtonActive: {
-      borderColor: palette.primary,
-      backgroundColor: palette.primary,
+    tabButtonActive: { borderColor: palette.primary },
+    tabButtonText: { color: palette.textMuted, fontSize: 14 },
+    tabButtonTextActive: { color: palette.primaryStrong, fontWeight: "700" },
+    screen: { flex: 1 },
+    scrollContent: { paddingBottom: 48, gap: 15 },
+    toolbarRow: { flexDirection: "row", alignItems: "center", gap: 10 },
+    searchBar: {
+      flex: 1, flexDirection: "row", alignItems: "center", paddingHorizontal: 13, gap: 12,
+      minHeight: 48, borderWidth: 1, borderColor: palette.border, borderRadius: 5, backgroundColor: palette.panel,
     },
-    tabButtonText: {
-      color: palette.textMuted,
-      fontSize: 13,
-      fontWeight: "700",
+    lens: {
+      width: 14, height: 14, borderWidth: 1.6, borderColor: palette.textSoft, borderRadius: 7,
+      marginBottom: 3,
     },
-    tabButtonTextActive: {
-      color: palette.primaryText,
+    handle: {
+      width: 7, height: 1.6, position: "absolute", top: 12, left: 9,
+      backgroundColor: palette.textSoft, transform: [{ rotate: "45deg" }],
     },
-    screen: {
-      flex: 1,
+    modeSwitch: { flexDirection: "row", alignItems: "center" },
+    modeButton: { width: 44, height: 44, alignItems: "center", justifyContent: "center", borderRadius: 5 },
+    modeActive: { backgroundColor: palette.backgroundSoft },
+    modeIcon: { flexDirection: "row", flexWrap: "wrap", width: 19, height: 19, alignContent: "space-between", justifyContent: "space-between" },
+    iconLine: { width: 19, height: 3, borderRadius: 1 },
+    iconSquare: { width: 8, height: 8, borderRadius: 1 },
+    libraryActions: {
+      flexDirection: "row", alignItems: "center", justifyContent: "space-between",
+      flexWrap: "wrap", columnGap: 18,
     },
-    scrollContent: {
-      paddingBottom: 20,
-      gap: 12,
+    filterButton: {
+      maxWidth: "100%", minHeight: 44, flexDirection: "row", gap: 10, alignItems: "center", paddingHorizontal: 4,
     },
-    toolbarRow: {
-      gap: 10,
+    filterLabel: { color: palette.text, fontSize: 16, fontWeight: "700", flexShrink: 1 },
+    chevron: {
+      width: 9, height: 9, marginBottom: 5, borderBottomWidth: 1.5, borderRightWidth: 1.5,
+      borderColor: palette.textMuted, transform: [{ rotate: "45deg" }],
     },
-    searchInput: {
-      minHeight: 44,
-      borderWidth: 1,
-      borderColor: palette.border,
-      backgroundColor: palette.panel,
-      color: palette.text,
-      borderRadius: 2,
-      paddingHorizontal: 12,
-      fontSize: 14,
-    },
-    modeSwitch: {
-      flexDirection: "row",
-      gap: 8,
-      alignSelf: "flex-start",
-    },
-    listColumn: {
-      gap: 8,
-    },
+    listColumn: { backgroundColor: palette.panel, borderRadius: 6, overflow: "hidden" },
     docRow: {
-      flexDirection: "row",
-      gap: 10,
-      borderWidth: 1,
-      borderColor: palette.border,
-      backgroundColor: palette.panel,
-      borderRadius: 2,
-      padding: 12,
-      alignItems: "flex-start",
+      borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: palette.border,
+      paddingHorizontal: 17, paddingVertical: 18,
     },
-    docRowSelected: {
-      borderColor: palette.primary,
-      backgroundColor: palette.backgroundSoft,
-    },
-    docMark: {
-      width: 42,
-      height: 42,
-      borderWidth: 1,
-      borderColor: palette.border,
-      backgroundColor: palette.chip,
-      borderRadius: 2,
-      justifyContent: "center",
-      alignItems: "center",
-    },
-    docMarkText: {
-      color: palette.primaryStrong,
-      fontSize: 12,
-      fontWeight: "800",
-    },
-    docCopy: {
-      flex: 1,
-      gap: 4,
-    },
-    docTitle: {
-      color: palette.text,
-      fontSize: 15,
-      fontWeight: "700",
-    },
-    docExcerpt: {
-      color: palette.textSoft,
-      fontSize: 13,
-      lineHeight: 19,
-    },
-    docTime: {
-      color: palette.textSoft,
-      fontSize: 11,
-      marginTop: 2,
-    },
-    previewGrid: {
-      flexDirection: "row",
-      flexWrap: "wrap",
-      gap: 8,
-    },
+    selectedTitle: { color: palette.primaryStrong },
+    docCopy: { flexGrow: 1, gap: 10 },
+    titleLine: { flexDirection: "row", alignItems: "baseline", gap: 10 },
+    docTitle: { flex: 1, color: palette.text, fontSize: 16, fontWeight: "700" },
+    docExcerpt: { color: palette.textSoft, fontSize: 14, lineHeight: 22 },
+    docMeta: { marginTop: "auto", flexDirection: "row", flexWrap: "wrap", alignItems: "center", columnGap: 12, rowGap: 4 },
+    docCategory: { color: palette.primaryStrong, fontSize: 13, fontWeight: "600" },
+    docTime: { color: palette.textSoft, fontSize: 13 },
+    previewGrid: { flexDirection: "row", flexWrap: "wrap", justifyContent: "space-between", rowGap: 16 },
     previewCard: {
-      width: "48.8%",
-      minHeight: 132,
-      borderWidth: 1,
-      borderColor: palette.border,
-      backgroundColor: palette.panel,
-      borderRadius: 2,
-      padding: 12,
-      justifyContent: "space-between",
+      width: stacked ? "100%" : "48%", minHeight: 132, backgroundColor: palette.panel,
+      borderRadius: 7, paddingHorizontal: 14, paddingVertical: 17,
     },
-    previewCardSelected: {
-      borderColor: palette.primary,
-      backgroundColor: palette.backgroundSoft,
-    },
-    previewCardTitle: {
-      color: palette.text,
-      fontSize: 14,
-      lineHeight: 20,
-      fontWeight: "700",
-    },
-    previewCardText: {
-      color: palette.textMuted,
-      fontSize: 12,
-      lineHeight: 18,
-    },
-    previewCardTime: {
-      color: palette.textSoft,
-      fontSize: 11,
-    },
-    docHeader: {
-      gap: 10,
-    },
-    docHeaderCopy: {
-      gap: 6,
-    },
+    categoryRow: { gap: 8, alignItems: "center" },
+    docHeader: { gap: 16 },
+    docHeaderCopy: { gap: 8 },
     editorTitle: {
       color: palette.text,
       fontSize: 20,
@@ -1364,10 +1522,11 @@ function createStyles(palette: Palette, topInset: number) {
     },
     editorMeta: {
       color: palette.textSoft,
-      fontSize: 12,
+      fontSize: 14,
     },
     docHeaderActions: {
       flexDirection: "row",
+      flexWrap: "wrap",
       gap: 8,
       alignSelf: "flex-start",
     },
@@ -1379,12 +1538,16 @@ function createStyles(palette: Palette, topInset: number) {
       padding: 14,
       minHeight: 420,
     },
+    editorHint: {
+      position: "absolute", color: palette.textSoft, fontSize: 15, paddingVertical: 6, includeFontPadding: true,
+    },
     editorInput: {
       minHeight: 420,
       color: palette.text,
       fontSize: 15,
-      lineHeight: 24,
-      padding: 0,
+      includeFontPadding: true,
+      paddingHorizontal: 0,
+      paddingVertical: 6,
       backgroundColor: "transparent",
     },
     footerActions: {
@@ -1405,15 +1568,11 @@ function createStyles(palette: Palette, topInset: number) {
       fontSize: 17,
       fontWeight: "800",
     },
-    exportInput: {
-      minHeight: 44,
-      borderWidth: 1,
-      borderColor: palette.border,
-      backgroundColor: palette.background,
-      color: palette.text,
-      borderRadius: 2,
-      paddingHorizontal: 12,
-      fontSize: 14,
+    exportHint: {
+      color: palette.textSoft,
+      fontSize: 12,
+      lineHeight: 18,
+      marginTop: -2,
     },
     exportFormatRow: {
       flexDirection: "row",
@@ -1430,6 +1589,7 @@ function createStyles(palette: Palette, topInset: number) {
       gap: 8,
     },
     formatButton: {
+      paddingVertical: 4,
       minHeight: 34,
       paddingHorizontal: 10,
       borderWidth: 1,
@@ -1463,10 +1623,6 @@ function createStyles(palette: Palette, topInset: number) {
       fontSize: 24,
       lineHeight: 30,
       fontWeight: "800",
-    },
-    readerMetaTitle: {
-      color: palette.textSoft,
-      fontSize: 12,
     },
     settingsCard: {
       borderWidth: 1,
@@ -1555,12 +1711,14 @@ function createStyles(palette: Palette, topInset: number) {
       opacity: 0.9,
     },
     projectFooterText: {
+      flexShrink: 1,
       color: palette.textMuted,
       fontSize: 13,
       lineHeight: 20,
     },
     modalScrim: {
-      flex: 1,
+      flexGrow: 1,
+      paddingVertical: 24,
       backgroundColor: "rgba(0,0,0,0.18)",
       justifyContent: "center",
       paddingHorizontal: 18,
@@ -1588,16 +1746,6 @@ function createStyles(palette: Palette, topInset: number) {
     },
     modalSubtitle: {
       color: palette.textSoft,
-      fontSize: 14,
-    },
-    modalInput: {
-      minHeight: 44,
-      borderWidth: 1,
-      borderColor: palette.border,
-      backgroundColor: palette.background,
-      color: palette.text,
-      borderRadius: 2,
-      paddingHorizontal: 12,
       fontSize: 14,
     },
     modalActions: {

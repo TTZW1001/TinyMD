@@ -12,7 +12,6 @@ export type MarkdownDocument = {
   content: string;
   updatedAt: string;
   excerpt: string;
-  storageUri?: string;
-  originalUri?: string;
+  category?: string;
   isBundled?: boolean;
 };

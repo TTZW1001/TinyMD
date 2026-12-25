@@ -6,13 +6,7 @@ function isoMinutesAgo(minutes: number) {
   return new Date(now.getTime() - minutes * 60 * 1000).toISOString();
 }
 
-export const LEGACY_BUNDLED_IDS = [
-  "doc-android-plan",
-  "doc-readme",
-  "doc-journal",
-];
-
-export const GUIDE_DOCUMENT_ID = "doc-guide";
+const GUIDE_DOCUMENT_ID = "doc-guide";
 
 export const sampleDocuments: MarkdownDocument[] = [
   {
@@ -32,7 +26,7 @@ TinyMD 是一款面向安卓手机的轻量级 Markdown 工作区，适合随手
 - 导入本地 \`.md\` 文档
 - 最近文件列表与窗口两种浏览方式
 - 阅读模式与源码编辑模式切换
-- 本地保存、重命名、删除
+- 自动保存、文档分类、重命名、删除
 - 导出为 \`.md\` 或 PDF
 - 浅色、夜间、Sepia 三种主题
 
@@ -40,8 +34,8 @@ TinyMD 是一款面向安卓手机的轻量级 Markdown 工作区，适合随手
 
 1. 点击“导入”选择本地 Markdown 文件。
 2. 点击“新建”创建空白文档。
-3. 在“最近”页查看和打开文档。
-4. 在“编辑”页修改内容并保存。
+3. 在“最近”页点击“全部分类”再选“新建分类”建立分类。长按文档可移动，长按分类可改名或删除。
+4. 在“编辑”页切到源码，停止输入后自动保存。点开“工具”后左右滑动可查找替换、撤销和重做。
 5. 在“阅读”页查看排版效果。
 6. 在“设置”页切换主题并查看更新日志。
 

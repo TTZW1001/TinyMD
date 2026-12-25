@@ -852,12 +852,12 @@ const styles = StyleSheet.create({
   bullet: {
     fontSize: 16,
     lineHeight: 24,
-    width: 14,
+    minWidth: 14,
   },
   number: {
     fontSize: 14,
     lineHeight: 24,
-    width: 28,
+    minWidth: 28,
     fontWeight: "700",
   },
   listText: {
@@ -894,7 +894,7 @@ const styles = StyleSheet.create({
     lineHeight: 20,
   },
   taskBox: {
-    width: 16,
+    minWidth: 16,
     fontSize: 13,
     lineHeight: 24,
   },

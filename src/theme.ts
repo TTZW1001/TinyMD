@@ -11,6 +11,7 @@ export type Palette = {
   textSoft: string;
   primary: string;
   primaryStrong: string;
+  buttonFill: string;
   primaryText: string;
   editorSurface: string;
   editorLine: string;
@@ -30,6 +31,7 @@ export const palettes: Record<ThemeMode, Palette> = {
     textSoft: "#6c6a64",
     primary: "#cc785c",
     primaryStrong: "#a9583e",
+    buttonFill: "#ad5f43",
     primaryText: "#ffffff",
     editorSurface: "#fffdf9",
     editorLine: "rgba(217, 209, 198, 0.45)",
@@ -47,6 +49,7 @@ export const palettes: Record<ThemeMode, Palette> = {
     textSoft: "#a09d96",
     primary: "#cc785c",
     primaryStrong: "#de8e72",
+    buttonFill: "#ad5f43",
     primaryText: "#ffffff",
     editorSurface: "#1a1917",
     editorLine: "rgba(160, 157, 150, 0.15)",
@@ -64,6 +67,7 @@ export const palettes: Record<ThemeMode, Palette> = {
     textSoft: "#7a6c5d",
     primary: "#b96b53",
     primaryStrong: "#96513c",
+    buttonFill: "#ad604a",
     primaryText: "#ffffff",
     editorSurface: "#fff8ec",
     editorLine: "rgba(210, 192, 164, 0.45)",

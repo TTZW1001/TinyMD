@@ -2,7 +2,7 @@
   "expo": {
     "name": "TinyMD",
     "slug": "tinymd",
-    "version": "1.1.0",
+    "version": "1.2.9",
     "orientation": "portrait",
     "icon": "./icon.png",
     "userInterfaceStyle": "automatic",
@@ -15,7 +15,7 @@
       "**/*"
     ],
     "android": {
-      "versionCode": 6,
+      "versionCode": 16,
       "package": "com.tinymd.app",
       "adaptiveIcon": {
         "foregroundImage": "./icon.png",
